@@ -1,0 +1,442 @@
+================================================================================
+ATMOSDATA LAKEHOUSE — MASTER SCAFFOLD PROMPT
+================================================================================
+Project: AtmosData Lakehouse: API-Driven Weather Analytics System
+Stack: Python · OpenWeatherMap API · Apache Parquet · DuckDB · dbt · Streamlit
+Infra: Local-first, cloud-ready (S3/GCS drop-in via fsspec)
+================================================================================
+
+You are a senior data engineer. Scaffold a complete, production-quality
+end-to-end data engineering project called "AtmosData Lakehouse" from scratch.
+Follow the architecture, folder structure, and implementation instructions below
+exactly. Generate every file listed. Do not skip any file. Add inline comments
+where non-obvious logic exists.
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 1 — PROJECT STRUCTURE
+────────────────────────────────────────────────────────────────────────────────
+
+Generate the following directory tree:
+
+atmosdata/
+├── .env.example
+├── .gitignore
+├── README.md
+├── requirements.txt
+├── docker-compose.yml                  # optional local orchestration
+│
+├── ingestion/
+│   ├── __init__.py
+│   ├── fetch_current.py                # hits /current weather endpoint
+│   ├── fetch_forecast.py               # hits /forecast 5-day endpoint
+│   ├── fetch_historical.py             # hits /timemachine or One Call 3.0
+│   └── schemas.py                      # Pydantic models for raw API responses
+│
+├── lake/
+│   ├── __init__.py
+│   ├── writer.py                       # writes raw JSON → Bronze Parquet
+│   ├── partitioner.py                  # partitions by city/year/month/day
+│   └── storage.py                      # fsspec abstraction (local + S3)
+│
+├── transform/
+│   ├── __init__.py
+│   ├── bronze_to_silver.py             # cleans + normalizes raw Parquet
+│   ├── silver_to_gold.py               # aggregates + feature engineering
+│   └── quality.py                      # Great Expectations / pandera checks
+│
+├── warehouse/
+│   ├── __init__.py
+│   ├── duckdb_engine.py                # DuckDB connection + query runner
+│   └── loader.py                       # loads Gold Parquet → DuckDB tables
+│
+├── dbt_project/                        # dbt project for SQL transformations
+│   ├── dbt_project.yml
+│   ├── profiles.yml
+│   ├── models/
+│   │   ├── staging/
+│   │   │   ├── stg_weather_current.sql
+│   │   │   └── stg_weather_forecast.sql
+│   │   ├── intermediate/
+│   │   │   └── int_daily_aggregates.sql
+│   │   └── marts/
+│   │       ├── mart_city_weather_summary.sql
+│   │       ├── mart_temperature_trends.sql
+│   │       └── mart_extreme_events.sql
+│   └── tests/
+│       └── generic/
+│           └── not_null_temperature.sql
+│
+├── pipeline/
+│   ├── __init__.py
+│   ├── orchestrator.py                 # coordinates ingestion → lake → transform → load
+│   └── scheduler.py                    # APScheduler or cron wrapper
+│
+├── dashboard/
+│   ├── app.py                          # Streamlit entry point
+│   ├── components/
+│   │   ├── kpi_cards.py
+│   │   ├── temperature_chart.py
+│   │   ├── humidity_heatmap.py
+│   │   ├── wind_rose.py
+│   │   └── extreme_events_table.py
+│   └── utils/
+│       ├── db.py                       # DuckDB query helpers for dashboard
+│       └── formatters.py
+│
+├── tests/
+│   ├── test_ingestion.py
+│   ├── test_transforms.py
+│   ├── test_duckdb_loader.py
+│   └── conftest.py
+│
+└── notebooks/
+    ├── 01_exploration.ipynb
+    ├── 02_bronze_silver_walkthrough.ipynb
+    └── 03_analytics_queries.ipynb
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 2 — TECHNOLOGY STACK
+────────────────────────────────────────────────────────────────────────────────
+
+Use exactly these libraries. Pin versions in requirements.txt.
+
+  requests==2.32.3            # API calls
+  pydantic==2.7.1             # schema validation
+  pandas==2.2.2               # dataframe ops
+  pyarrow==16.1.0             # Parquet read/write
+  duckdb==0.10.3              # in-process OLAP warehouse
+  dbt-duckdb==1.8.1           # dbt adapter for DuckDB
+  fsspec==2024.3.1            # storage abstraction
+  s3fs==2024.3.1              # S3 backend (optional)
+  great-expectations==0.18.15 # data quality
+  streamlit==1.35.0           # dashboard
+  plotly==5.22.0              # charts
+  APScheduler==3.10.4         # scheduling
+  python-dotenv==1.0.1        # env management
+  pytest==8.2.1               # testing
+  pytest-mock==3.14.0
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 3 — DATA LAKE ARCHITECTURE (MEDALLION)
+────────────────────────────────────────────────────────────────────────────────
+
+Bronze Layer  — Raw API JSON responses, written as Parquet immediately on ingest.
+               Partition: lake/bronze/city={city}/year={YYYY}/month={MM}/day={DD}/
+               Never mutate. Append-only.
+
+Silver Layer  — Cleaned, typed, normalized. One row = one weather observation.
+               Partition: lake/silver/city={city}/year={YYYY}/month={MM}/
+               Deduplication key: (city, observed_at).
+
+Gold Layer    — Aggregated analytics-ready tables.
+               lake/gold/daily_summary/   — daily min/max/avg per city
+               lake/gold/hourly_trends/   — hourly rollups
+               lake/gold/extreme_events/  — records where conditions exceed thresholds
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 4 — API INTEGRATION DETAILS
+────────────────────────────────────────────────────────────────────────────────
+
+API Provider: OpenWeatherMap (free tier works for current + 5-day forecast)
+Base URL: https://api.openweathermap.org/data/2.5/
+
+Endpoints to integrate:
+  GET /weather          → current conditions (temp, humidity, wind, description)
+  GET /forecast         → 5-day / 3-hour forecast
+  GET /air_pollution    → AQI, CO, NO2, O3 (bonus layer)
+
+Authentication: API key via query param ?appid={OPENWEATHER_API_KEY}
+Units: metric (Celsius, m/s)
+
+Cities to track (configurable via config.py):
+  ["London", "New York", "Tokyo", "Mumbai", "Sydney", "São Paulo"]
+
+Pydantic schemas to generate in ingestion/schemas.py:
+  - CurrentWeatherResponse
+  - ForecastResponse + ForecastItem
+  - AirPollutionResponse
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 5 — ETL PIPELINE LOGIC
+────────────────────────────────────────────────────────────────────────────────
+
+ingestion/fetch_current.py
+  - Accepts list of city names
+  - Calls /weather for each city
+  - Validates response with Pydantic
+  - Returns list of CurrentWeatherResponse objects
+  - Handles rate limiting with exponential backoff (max 3 retries)
+
+lake/writer.py
+  - Accepts list of validated response objects
+  - Converts to pandas DataFrame
+  - Writes to Bronze layer as Parquet using pyarrow
+  - Adds ingestion metadata: ingested_at (UTC), source="openweathermap"
+
+transform/bronze_to_silver.py
+  - Reads Bronze Parquet for a given date range
+  - Renames columns to snake_case
+  - Casts types: temps to float, timestamps to datetime64[UTC]
+  - Drops duplicates on (city, observed_at)
+  - Adds derived columns: temp_celsius_rounded, wind_speed_kmh
+  - Writes to Silver layer
+
+transform/silver_to_gold.py
+  - Reads Silver layer
+  - Produces three Gold tables:
+      1. daily_summary: GROUP BY city, date → min/max/avg temp, avg humidity, total_precip
+      2. hourly_trends: GROUP BY city, hour → avg temp, avg wind_speed
+      3. extreme_events: WHERE temp > 35 OR temp < -10 OR wind_speed > 20 OR humidity > 95
+
+warehouse/loader.py
+  - Reads Gold Parquet files
+  - Creates DuckDB tables if not exist
+  - Upserts using INSERT OR REPLACE strategy
+  - Tables: weather_daily_summary, weather_hourly_trends, weather_extreme_events
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 6 — DBT MODELS
+────────────────────────────────────────────────────────────────────────────────
+
+Configure dbt_project.yml to use DuckDB adapter pointing to lake/warehouse.duckdb.
+
+Staging models (materialized as views):
+  stg_weather_current     — select + rename from raw DuckDB table
+  stg_weather_forecast    — select + rename from forecast table
+
+Intermediate models (materialized as tables):
+  int_daily_aggregates    — daily rollup joining current + forecast
+
+Mart models (materialized as tables, schema=analytics):
+  mart_city_weather_summary   — latest conditions per city, 7-day trend
+  mart_temperature_trends     — 30-day rolling avg temperature per city
+  mart_extreme_events         — all extreme events with severity classification:
+                                  SEVERE = temp>40 OR wind>25
+                                  MODERATE = temp>35 OR wind>20
+                                  WATCH = temp>30 OR humidity>90
+
+Add dbt tests: not_null on city, observed_at, temperature.
+Add dbt docs block for each mart model.
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 7 — STREAMLIT DASHBOARD
+────────────────────────────────────────────────────────────────────────────────
+
+Entry point: dashboard/app.py
+Design language: "Raw Signal, Clean Layer" — Industrial precision meets atmospheric clarity
+Core Aesthetic Direction
+Visual Identity
+
+text
+
+Style:        Neo-Industrial Minimalism
+Tone:         Data-first, Zero noise
+Inspiration:  Aviation instruments + Terminal UIs + Scientific dashboards
+NOT:          Glassmorphism, AI gradients, soft blobs, rounded everything
+
+Color System
+Primary Palette
+
+text
+
+Background Base      #0A0D12    Deep atmospheric black
+Surface Layer        #111720    Card / panel base
+Surface Elevated     #161E2B    Hover states, modals
+Border Primary       #1E2D3D    Structural lines
+Border Accent        #243447    Subtle dividers
+
+Data Colors (Semantic)
+
+text
+
+Signal Cyan          #00C2E0    Primary metrics, active states
+Alert Amber          #F5A623    Warnings, threshold breaches
+Danger Red           #E03E3E    Critical alerts, errors
+Safe Green           #2ECC8A    Nominal readings, success
+Pressure Purple      #7B61FF    Secondary data layer
+Neutral Slate        #8899AA    Labels, secondary text
+
+Temperature Scale (Diverging)
+
+text
+
+Extreme Cold         #1A6EFF
+Moderate Cold        #4FA8FF
+Neutral              #8899AA
+Moderate Warm        #FF9A3C
+Extreme Hot          #FF3C3C
+
+Typography
+Type Stack
+
+CSS
+
+--font-data:    'JetBrains Mono', 'Fira Code', monospace;
+--font-ui:      'Inter', 'IBM Plex Sans', sans-serif;
+--font-label:   'Inter', sans-serif;
+
+Type Scale
+
+text
+
+Data Display      48px / 600wt / Mono      Live metric numbers
+Section Header    13px / 700wt / UI        ALL CAPS + letter-spacing: 0.12em
+Card Title        14px / 500wt / UI        Station names, chart titles
+Body Label        12px / 400wt / UI        Axis labels, metadata
+Micro Tag         10px / 500wt / Mono      Unit badges, status codes
+
+Typography Rules
+
+text
+
+✓  Monospace for ALL numeric values
+✓  ALL CAPS for section headers
+✓  Tight letter-spacing on display numbers (−0.02em)
+✓  Wide letter-spacing on labels (+0.08–0.12em)
+✗  Never mix font weights on same line
+✗  Never center-align data tables
+
+
+
+Page layout: wide mode, sidebar for city selector + date range.
+
+Tabs:
+  Tab 1 — Overview
+    - 4 KPI cards: Current Temp, Humidity, Wind Speed, AQI
+    - 7-day temperature line chart (plotly)
+    - City comparison bar chart (avg temp last 30 days)
+
+  Tab 2 — Trends
+    - 30-day rolling avg temperature (plotly line, multi-city)
+    - Humidity heatmap: city × day (plotly imshow)
+    - Precipitation bar chart
+
+  Tab 3 — Extreme Events
+    - Filterable table: city, date, condition, severity badge
+    - Severity = color-coded: SEVERE=red, MODERATE=orange, WATCH=yellow
+
+  Tab 4 — Raw Explorer
+    - SQL input box → runs against DuckDB → returns DataFrame → st.dataframe
+    - Shows query execution time
+
+All queries go through dashboard/utils/db.py using @st.cache_data with ttl=300.
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 8 — ORCHESTRATION
+────────────────────────────────────────────────────────────────────────────────
+
+pipeline/orchestrator.py
+  - run_pipeline(cities, date=None) function
+  - Steps:
+      1. fetch_current(cities)
+      2. write_bronze(raw_data)
+      3. bronze_to_silver(date)
+      4. silver_to_gold(date)
+      5. load_to_duckdb()
+      6. run_dbt_models()   ← subprocess call: dbt run --profiles-dir ...
+  - Log each step with timestamps using Python logging (INFO level)
+  - On failure: log error, send to dead-letter queue (simple JSON file)
+
+pipeline/scheduler.py
+  - Use APScheduler BlockingScheduler
+  - Schedule: every 3 hours for current weather
+  - Schedule: once daily at 01:00 UTC for full pipeline
+  - CLI: python -m pipeline.scheduler start
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 9 — TESTING
+────────────────────────────────────────────────────────────────────────────────
+
+tests/conftest.py
+  - Fixtures: mock_api_response (returns sample JSON), temp_lake_dir (tmp_path)
+
+tests/test_ingestion.py
+  - test_fetch_current_success: mock requests.get, assert Pydantic model populated
+  - test_fetch_current_retry: mock 429 → 200, assert retry logic fires
+  - test_schema_validation_failure: pass bad JSON, assert ValidationError raised
+
+tests/test_transforms.py
+  - test_bronze_to_silver_deduplication: write duplicate rows, assert one survives
+  - test_silver_to_gold_extreme_events: assert rows with temp>35 appear in gold
+
+tests/test_duckdb_loader.py
+  - test_table_creation: assert tables exist after loader.load()
+  - test_upsert_idempotency: run loader twice, assert row count unchanged
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 10 — CONFIGURATION & ENV
+────────────────────────────────────────────────────────────────────────────────
+
+.env.example:
+  OPENWEATHER_API_KEY=your_key_here
+  LAKE_BASE_PATH=./lake
+  DUCKDB_PATH=./lake/warehouse.duckdb
+  LOG_LEVEL=INFO
+  CITIES=London,New York,Tokyo,Mumbai,Sydney
+
+config.py (generate this file):
+  - Loads dotenv
+  - Exports typed constants: API_KEY, LAKE_BASE_PATH, DUCKDB_PATH, CITIES (list)
+  - THRESHOLDS dict: {"high_temp": 35, "low_temp": -10, "high_wind": 20, "high_humidity": 95}
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 11 — README.md
+────────────────────────────────────────────────────────────────────────────────
+
+Generate a complete README.md with:
+  - Project title + one-line description
+  - Architecture diagram (ASCII)
+  - Prerequisites (Python 3.11+, OpenWeatherMap API key)
+  - Setup instructions (clone → pip install → .env → python -m pipeline.scheduler start)
+  - Dashboard instructions (streamlit run dashboard/app.py)
+  - dbt instructions (cd dbt_project && dbt run)
+  - Folder structure tree
+  - Key design decisions (Medallion architecture, DuckDB rationale, dbt for SQL layer)
+  - Cloud readiness note (swap fsspec local → s3fs for S3 migration)
+  - Resume bullet points section: 3–5 bullets describing what this project demonstrates
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 12 — IMPLEMENTATION ORDER
+────────────────────────────────────────────────────────────────────────────────
+
+Build in this sequence to enable incremental testing:
+
+  1.  config.py + .env.example
+  2.  ingestion/schemas.py (Pydantic models)
+  3.  ingestion/fetch_current.py
+  4.  ingestion/fetch_forecast.py
+  5.  lake/storage.py + lake/writer.py + lake/partitioner.py
+  6.  transform/bronze_to_silver.py
+  7.  transform/silver_to_gold.py
+  8.  transform/quality.py
+  9.  warehouse/duckdb_engine.py + warehouse/loader.py
+  10. dbt_project/ (all models + tests)
+  11. pipeline/orchestrator.py
+  12. pipeline/scheduler.py
+  13. dashboard/utils/ + dashboard/components/ + dashboard/app.py
+  14. tests/
+  15. README.md + docker-compose.yml
+
+────────────────────────────────────────────────────────────────────────────────
+GENERATION INSTRUCTIONS
+────────────────────────────────────────────────────────────────────────────────
+
+- Generate ALL files listed above. Do not summarize or skip any.
+- Each file should be complete and immediately runnable (no TODOs left empty).
+- Use type hints throughout Python code.
+- Follow PEP 8.
+- Each module must have a module-level docstring.
+- Use pathlib.Path (not os.path) for all file system operations.
+- Use structlog or Python logging (not print) for all output.
+- DuckDB operations must use context managers.
+- All API calls must handle: 401 (bad key), 404 (city not found), 429 (rate limit),
+  500+ (server error).
+- Streamlit charts use plotly with the dark terminal color scheme:
+    bg=#000000, paper_bg=#111111, accent=#AAFF00, text=#F0EDE0, grid=#222222
+
+Begin generation now, starting with Section 12 implementation order.
+Output each file with a clear header: === FILE: path/to/file.py ===
+
+================================================================================
+END OF MASTER PROMPT
+================================================================================

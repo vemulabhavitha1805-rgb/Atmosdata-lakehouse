@@ -1,0 +1,20 @@
+# AtmosData Lakehouse — dbt Profiles
+# Points to the local DuckDB warehouse database.
+
+atmosdata:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ../lake/warehouse.duckdb
+      schema: main
+      threads: 4
+      extensions:
+        - parquet
+    prod:
+      type: duckdb
+      path: ../lake/warehouse.duckdb
+      schema: main
+      threads: 8
+      extensions:
+        - parquet

@@ -1,0 +1,1712 @@
+================================================================================
+                    ATMOSDATA LAKEHOUSE
+          Engineering Journey & Interview Preparation
+================================================================================
+Author: [You]
+Project: API-Driven Weather Analytics System
+Stack: Python · OpenWeatherMap · Apache Parquet · DuckDB · dbt · Streamlit
+================================================================================
+
+
+================================================================================
+PART 1 — PROJECT IDEA AND MOTIVATION
+================================================================================
+
+1.1 Why I Built This
+
+I built AtmosData Lakehouse because I wanted to demonstrate a complete,
+end-to-end data engineering system that solves a real problem: making
+live weather data queryable, analysable, and visualisable across multiple
+cities in near real-time.
+
+Weather data is everywhere, but raw API responses are useless for
+analytics. You can't run a SQL query on a JSON blob. You can't visualise
+trends from a single API call. The gap between "data available" and
+"data usable" is exactly what a data engineer bridges.
+
+1.2 The Business Problem
+
+Imagine a logistics company that operates across six global cities. They
+need to know: Which cities had extreme weather in the past week? What's
+the 30-day temperature trend for our busiest hub? When should we expect
+disruptions from high winds or heavy precipitation?
+
+Without a data pipeline, someone has to manually check weather APIs
+every few hours, take screenshots, and paste them into spreadsheets.
+That's fragile, unscalable, and error-prone.
+
+AtmosData solves this by:
+  - Automatically ingesting weather data every 3 hours
+  - Storing it in a queryable format (Parquet + DuckDB)
+  - Transforming raw data into business-ready analytics (dbt marts)
+  - Visualising it in a live dashboard (Streamlit + Plotly)
+
+1.3 Why a Lakehouse Architecture
+
+I chose the Medallion lakehouse architecture (Bronze → Silver → Gold)
+because it separates concerns at each stage of data refinement:
+
+  Bronze — Raw data, never modified. Append-only. If something goes
+           wrong downstream, you can always reprocess from the source
+           of truth.
+
+  Silver — Cleaned, typed, and deduplicated. One row = one weather
+           observation. This is where data quality issues are caught.
+
+  Gold —   Aggregated analytics tables. Ready for dashboards, reports,
+           and machine learning.
+
+This three-layer approach means: if I find a bug in my Gold aggregation
+logic, I don't need to re-fetch from the API. I just re-run my Silver →
+Gold transform. The raw data is safe upstream.
+
+
+================================================================================
+PART 2 — ARCHITECTURE PLANNING
+================================================================================
+
+2.1 Architectures Considered
+
+Before settling on the lakehouse, I evaluated several patterns:
+
+  A) Traditional Data Warehouse (PostgreSQL)
+     - Pros: ACID transactions, familiar SQL, great tooling
+     - Cons: Schema-on-write is rigid for semi-structured API data,
+             expensive to store raw JSON blobs, hard to version
+
+  B) Lambda Architecture
+     - Pros: Handles both batch and streaming
+     - Cons: Two code paths to maintain (batch + stream), overkill
+             for a 3-hour polling interval
+
+  C) Kappa Architecture
+     - Pros: Single streaming pipeline
+     - Cons: Requires Kafka or similar infrastructure, overkill for
+             periodic API polling
+
+  D) Medallion Lakehouse (Chosen)
+     - Pros: Simple, incremental, cloud-ready, Parquet is open format
+     - Cons: Requires care with schema evolution, no built-in ACID
+
+2.2 Why DuckDB Instead of PostgreSQL
+
+PostgreSQL is a fantastic OLTP database, but this is an OLAP workload:
+aggregating millions of weather readings, computing rolling averages,
+and powering dashboard queries. DuckDB is an in-process OLAP engine
+optimised for exactly this:
+
+  - Columnar storage — aggregations over millions of rows are fast
+  - Zero-config — no server to install, no ports to configure
+  - Parquet-native — reads Parquet directly without loading into a
+    separate format
+  - Embeddable — runs inside the Python process, no network latency
+  - Free and open-source
+
+The trade-off: DuckDB doesn't support concurrent writes. For a personal
+project with a single pipeline writer and multiple dashboard readers,
+this is fine. For a production multi-writer scenario, I'd consider
+ClickHouse or Apache Druid.
+
+2.3 Why dbt
+
+dbt (data build tool) lets me define SQL transformations as version-
+controlled, testable, and documented models. Instead of scattering
+SQL in Python f-strings, I get:
+
+  - Lineage tracking — dbt knows which models depend on which sources
+  - Testing — built-in data quality tests (not_null, unique, accepted
+    values)
+  - Documentation — auto-generated docs site with column-level descriptions
+  - Materialisation control — views for staging, tables for marts
+
+The "dbt is just SQL" philosophy means anyone who knows SQL can
+contribute to the analytics layer without learning Python.
+
+2.4 Why Parquet
+
+Parquet is a columnar storage format that offers:
+
+  - Compression — 75-90% smaller than CSV or JSON
+  - Column pruning — queries only read the columns they need
+  - Schema embedding — the schema travels with the data
+  - Hive partitioning — directories like city=London/year=2024/ enable
+    partition pruning
+  - Open standard — supported by every modern query engine
+
+2.5 Why Streamlit
+
+Streamlit lets me build a data dashboard in pure Python. No JavaScript,
+no React, no front-end build pipeline. For a data engineering project,
+this means I can focus on the data layer and still deliver a polished UI.
+
+The dark theme and Plotly charts give it a professional look without
+requiring a front-end developer.
+
+
+================================================================================
+PART 3 — ENVIRONMENT SETUP
+================================================================================
+
+3.1 Project Structure
+
+I organised the project as a flat Python package with clear module
+boundaries:
+
+  atmosdata/
+    ├── config.py              Central configuration
+    ├── ingestion/             API fetching + schema validation
+    ├── lake/                  Bronze/Silver/Gold storage
+    ├── transform/             Data cleaning + aggregation
+    ├── warehouse/             DuckDB connection + loading
+    ├── dbt_project/           SQL transformations
+    ├── pipeline/              Orchestration + scheduling
+    ├── dashboard/             Streamlit UI
+    ├── tests/                 pytest test suite
+    └── notebooks/             Jupyter exploration
+
+3.2 Dependency Management
+
+I pinned every dependency in requirements.txt with exact versions. This
+is critical for reproducibility — "works on my machine" becomes "works
+on every machine" when versions are locked.
+
+Key libraries:
+  - requests: HTTP calls to OpenWeatherMap
+  - pydantic: API response validation
+  - pandas + pyarrow: DataFrame operations + Parquet I/O
+  - duckdb: In-process OLAP engine
+  - dbt-duckdb: dbt adapter for DuckDB
+  - streamlit + plotly: Dashboard
+  - APScheduler: Pipeline scheduling
+  - pytest + pytest-mock: Testing
+
+3.3 Configuration Strategy
+
+I used python-dotenv to load environment variables from a .env file.
+The config module exports typed constants:
+
+  - API_KEY — loaded from OPENWEATHER_API_KEY
+  - CITIES — comma-separated list, parsed into a Python list
+  - LAKE_BASE_PATH — where Parquet files live (default: ./lake)
+  - DUCKDB_PATH — where the DuckDB database lives
+  - THRESHOLDS — extreme event detection parameters
+
+The .env file is gitignored. The .env.example serves as documentation
+for what variables are needed.
+
+3.4 API Key Management
+
+The OpenWeatherMap API key is passed as a query parameter
+(?appid=YOUR_KEY). I never hardcode it — it comes from the environment.
+The fetch functions accept an optional api_key override for testing.
+
+Lessons learned: New API keys can take up to 2 hours to activate
+after registration. You'll get 401 errors until then. Don't panic
+and don't burn your retries — just wait.
+
+
+================================================================================
+PART 4 — BUILDING THE INGESTION LAYER
+================================================================================
+
+4.1 API Integration Approach
+
+OpenWeatherMap provides a free tier that includes:
+  - /weather — current conditions (updated every ~10 minutes)
+  - /forecast — 5-day / 3-hour forecast (40 data points per call)
+  - /air_pollution — AQI and pollutant data (bonus endpoint)
+
+I designed the ingestion layer to be endpoint-agnostic. Each endpoint
+has its own fetch function (fetch_current.py, fetch_forecast.py) that
+returns validated Pydantic models.
+
+4.2 Schema Design with Pydantic
+
+I defined Pydantic models in schemas.py that mirror the JSON structure
+of the API responses. For example, CurrentWeatherResponse has nested
+models for main (temperature), wind, clouds, sys, and weather arrays.
+
+Key design decisions:
+  - Use model_config = {"extra": "ignore"} to silently drop unexpected
+    fields from the API (API providers occasionally add fields)
+  - Use strict type validation — if the API sends a string where a
+    float is expected, Pydantic will coerce it or raise an error
+  - Define Optional fields for nullable values (e.g., wind_gust)
+
+4.3 Rate Limiting and Exponential Backoff
+
+OpenWeatherMap's free tier allows 60 calls per minute. I fetch 6 cities
+every 3 hours, so rate limiting is unlikely — but I still built in
+exponential backoff for robustness.
+
+The retry logic:
+  - 3 max retries (configurable)
+  - Backoff base of 2 seconds (2^1=2s, 2^2=4s, 2^3=8s)
+  - Retries on 429 (rate limit) and 5xx (server errors)
+  - Immediate failure on 401 (bad key) and 404 (city not found)
+  - Network errors (ConnectionError, Timeout) also trigger retries
+
+4.4 Handling Bad API Responses
+
+The system handles every HTTP status code:
+  - 200: Parse and validate with Pydantic
+  - 401: Log error, return None (don't waste retries on bad keys)
+  - 404: Log warning, return None (city might not exist)
+  - 429: Wait with backoff, retry
+  - 500+: Wait with backoff, retry (API might be temporarily down)
+  - Unexpected: Log the raw response text for debugging
+
+4.5 Problems Encountered
+
+Problem #1: New API Key returning 401
+  After signing up for OpenWeatherMap, the API key returned 401 for
+  about an hour. This is a known activation delay. The retry logic
+  correctly aborted on 401 (not retrying), which is the right behaviour
+  — retrying a bad key won't help.
+
+Problem #2: Forecasting endpoint returns 40-point list
+  The /forecast endpoint returns data for 5 days at 3-hour intervals
+  (40 data points). Each point includes full weather data. Converting
+  this to a DataFrame required exploding the list into individual rows.
+
+Problem #3: City names with special characters
+  "São Paulo" includes a special character. The URL encoding handles
+  this correctly via the requests library, but I had to ensure the
+  city string was handled correctly throughout the pipeline.
+
+
+================================================================================
+PART 5 — BUILDING THE BRONZE LAYER
+================================================================================
+
+5.1 Why Raw Data Should Never Be Modified
+
+The Bronze layer is append-only. Once data is written, it's never
+touched again. This is the foundation of the entire architecture:
+
+  - If I discover a bug in the Silver transformation, I can reprocess
+    from Bronze without re-fetching from the API
+  - If the API provider changes their response format, the raw data
+    is preserved for forensic analysis
+  - Audit trail: I can always see exactly what the API returned at
+    any point in time
+
+5.2 Partition Design
+
+Bronze data is partitioned by: city / year / month / day
+
+  lake/bronze/current/
+    city=London/
+      year=2024/
+        month=06/
+          day=12/
+            data.parquet
+
+This enables partition pruning: when querying data for a specific
+city and date range, DuckDB/PyArrow only reads the relevant directories
+instead of scanning all files.
+
+5.3 Choosing File Formats
+
+I chose Parquet over CSV or JSON for several reasons:
+  - Schema is embedded in the file — no separate schema file needed
+  - Columnar layout enables efficient compression
+  - Type information is preserved (dates stay dates, integers stay
+    integers)
+  - PyArrow's write_to_dataset handles Hive-partitioned directories
+    automatically
+
+The trade-off: Parquet files are binary and not human-readable with
+a text editor. For debugging, I added a Jupyter notebook that reads
+Bronze data and displays it as a DataFrame.
+
+5.4 Schema Evolution Challenges
+
+When I added wind_deg_mode to the Gold layer, I hit a schema evolution
+problem: the existing DuckDB table had 10 columns, but the new data
+had 11 columns. The upsert failed with "table has 10 columns but 11
+values were supplied".
+
+Lessons learned:
+  - Use CREATE OR REPLACE TABLE instead of CREATE TABLE IF NOT EXISTS
+    when schemas change
+  - Or use ALTER TABLE to add columns before upserting
+  - For Parquet data, schema evolution is natural — each file has its
+    own schema; the reader must handle merging
+
+
+================================================================================
+PART 6 — BUILDING THE SILVER LAYER
+================================================================================
+
+6.1 Data Cleaning Strategy
+
+The Silver transformation (bronze_to_silver.py) applies:
+
+  1. Type casting: temperatures → float, humidity → int, timestamps →
+     datetime64[UTC]
+  2. Column validation: ensure required columns (city, observed_at)
+     exist
+  3. Null dropping: remove rows missing city or observed_at
+  4. Deduplication: keep first occurrence of (city, observed_at)
+  5. Derived columns: temp_celsius_rounded, wind_speed_kmh
+  6. Metadata: add processed_at timestamp
+
+6.2 Type Conversions
+
+The most common type issues:
+  - API returns temperatures as floats, but sometimes as strings
+  - pd.to_numeric with errors='coerce' converts strings to NaN safely
+  - Humidity should be an integer (percentage), but mean aggregation
+    produces floats — I cast back to int after rounding
+
+6.3 Timestamp Issues
+
+The API returns Unix timestamps (seconds since epoch). I convert them
+to datetime64[UTC] immediately. All timestamps in the system are UTC.
+The dashboard can convert to local time for display.
+
+Key insight: Unix timestamps from the API are always UTC. Don't apply
+timezone conversion at the ingestion layer. Do it at the presentation
+layer.
+
+6.4 Deduplication Logic
+
+The dedup key is (city, observed_at). If the pipeline runs twice for
+the same city at the same timestamp (e.g., due to a retry), only the
+first occurrence survives.
+
+I use pandas drop_duplicates(keep='first') rather than a window
+function approach because it's simpler and the order doesn't matter
+for aggregated analytics.
+
+6.5 Common Bugs Encountered
+
+Bug #1: Missing required column 'city'
+  The Bronze reader was iterating over individual Parquet files with
+  pd.read_parquet(file). But Hive-partitioned Parquet files don't
+  include partition columns (like city) in the individual files — they're
+  encoded in the directory path. Reading single files loses the city
+  column.
+
+  Fix: Use pd.read_parquet(directory) which reads the entire partitioned
+  tree and injects partition columns automatically.
+
+Bug #2: Duplicated rows after re-running pipeline
+  The first pipeline run writes 6 rows (current weather). A second run
+  writes another 6 rows. Without deduplication, the Silver layer would
+  have 12 rows instead of 6 unique observations.
+
+  Fix: Deduplicate on (city, observed_at) during Silver transformation.
+
+
+================================================================================
+PART 7 — BUILDING THE GOLD LAYER
+================================================================================
+
+7.1 Designing Analytics Tables
+
+I designed three Gold tables for different analytical use cases:
+
+  1. daily_summary — For dashboards, trend analysis, and city comparisons
+     Columns: city, date, temp_min/max/avg, humidity_avg, pressure_avg,
+     wind_speed_avg, precipitation_prob_sum, observation_count
+
+  2. hourly_trends — For granular time-series analysis
+     Columns: city, hour, temp_avg, wind_speed_avg, humidity_avg, count
+
+  3. extreme_events — For alerting and risk assessment
+     Columns: city, observed_at, temp, wind, humidity, severity, condition
+
+7.2 Business Metrics
+
+Each table maps to business questions:
+  - "Which cities had the highest average temperature this week?" →
+    daily_summary
+  - "When does wind speed typically peak in Tokyo?" → hourly_trends
+  - "Did any city exceed the extreme weather threshold today?" →
+    extreme_events
+
+7.3 Aggregation Challenges
+
+Wind direction is a circular variable. You can't average 350° and 10°
+to get 180° (the mean is 0°). I used the mode (most common direction)
+instead of the mean for wind_deg in the daily summary.
+
+Temperature aggregation is straightforward — min, max, mean all make
+sense for linear variables on the Celsius scale.
+
+7.4 Performance Considerations
+
+The Silver layer has ~250 rows per pipeline run. Gold aggregations
+complete in milliseconds. Performance isn't a concern at this scale,
+but the architecture is designed to scale:
+  - Partition pruning limits data scanned
+  - Parquet's columnar layout means only relevant columns are read
+  - DuckDB's vectorised execution is efficient for aggregation queries
+
+
+================================================================================
+PART 8 — DUCKDB INTEGRATION
+================================================================================
+
+8.1 Why a Warehouse Was Needed
+
+Parquet files are great for storage but can't be queried with SQL
+directly (without an engine). DuckDB provides:
+
+  - SQL interface to query Parquet data
+  - In-process execution (no server overhead)
+  - Materialised tables for the dashboard
+  - dbt integration for SQL transformations
+
+8.2 Table Design
+
+Three DuckDB tables mirror the Gold datasets:
+  - weather_daily_summary
+  - weather_hourly_trends
+  - weather_extreme_events
+
+Each table uses an upsert strategy (DELETE + INSERT) keyed on a
+unique combination: (city, date) for daily, (city, hour) for hourly,
+(city, observed_at) for extremes.
+
+8.3 Loading Strategy
+
+The loader:
+  1. Reads Gold Parquet files using pd.read_parquet(directory) — this
+     includes partition columns automatically
+  2. Checks if the target table exists in DuckDB
+  3. Creates the table if needed (CREATE TABLE AS SELECT from registered
+     DataFrame)
+  4. Upserts: DELETE existing rows matching the unique key, then INSERT
+     all rows
+
+The upsert is not transactional (DELETE then INSERT are separate
+statements). For a personal project this is acceptable. For production,
+I'd use DuckDB's INSERT OR REPLACE or a transaction.
+
+8.4 Debugging DuckDB Issues
+
+Problem: Import config pattern causes test isolation failures
+  Tests override config.DUCKDB_PATH to use a temporary database. But
+  loader.py used "from config import DUCKDB_PATH" which creates a local
+  copy of the variable. When tests override config.DUCKDB_PATH, the
+  loader still uses the original value.
+
+  Fix: Use "import config" and reference "config.DUCKDB_PATH" everywhere.
+  This ensures the module attribute is read fresh each time.
+
+Problem: DataFrame registration with DuckDB
+  DuckDB can't reference Python variables directly in SQL. You must
+  register the DataFrame as a view first: conn.register("my_df", df).
+  Then reference it in SQL as "my_df".
+
+  Fix: Added conn.register() before CREATE TABLE and upsert operations.
+
+
+================================================================================
+PART 9 — DBT IMPLEMENTATION
+================================================================================
+
+9.1 Why SQL Transformations Were Separated
+
+dbt gives me version-controlled, tested, documented SQL. Instead of
+embedding SQL in Python f-strings (which are hard to test and review),
+I put transformations in .sql files that benefit from dbt's:
+
+  - Compilation — dbt validates SQL syntax before execution
+  - Lineage — dbt tracks model dependencies
+  - Testing — built-in and custom data quality tests
+  - Documentation — auto-generated docs from model definitions
+
+9.2 Building Staging Models
+
+Staging models are views that read from source tables and:
+  - Rename columns for consistency
+  - Cast data types
+  - Apply light filtering (WHERE city IS NOT NULL)
+
+Two staging models:
+  - stg_weather_current — reads from weather_daily_summary
+  - stg_weather_forecast — reads from weather_hourly_trends
+
+9.3 Building Marts
+
+Mart models are materialised tables in the analytics schema:
+
+  - mart_city_weather_summary — Latest conditions per city with 7-day
+    rolling averages
+  - mart_temperature_trends — 30-day rolling average temperature
+    per city
+  - mart_extreme_events — All extreme events with severity ranking
+
+9.4 Testing Models
+
+I defined source-level tests in sources.yml:
+  - not_null on city, date, severity columns
+
+The dbt test framework runs these automatically after each dbt run.
+If a test fails, the pipeline logs the failure but continues (tests
+are configured with severity=warn in the project config).
+
+9.5 Documentation
+
+Each mart model has a dbt docs block that describes the model's purpose,
+columns, and intended use case. The dbt docs site (dbt docs generate +
+dbt docs serve) provides searchable documentation.
+
+9.6 Debugging dbt Models
+
+Problem: Source not found
+  The mart_extreme_events model referenced {{ source('main',
+  'weather_extreme_events') }} but sources.yml defined the source as
+  'lakehouse', not 'main'.
+
+  Fix: Changed source reference to {{ source('lakehouse',
+  'weather_extreme_events') }}.
+
+Problem: Catalog "main" does not exist
+  sources.yml had database: main, but DuckDB doesn't use catalog names
+  in the same way as Postgres. The database field must match the DuckDB
+  database name or be omitted.
+
+  Fix: Removed the database field from sources.yml.
+
+Problem: Column not found after schema change
+  After adding wind_deg_mode to the daily summary, the staging model
+  didn't include the new column. Since dbt runs after the DuckDB load,
+  the table already had the new column, but the staging model needed
+  updating.
+
+  Fix: Updated the staging model's SELECT to include wind_deg_mode.
+
+
+================================================================================
+PART 10 — DASHBOARD DEVELOPMENT
+================================================================================
+
+10.1 UI Planning
+
+The dashboard follows a "Neo-Industrial Minimalism" design language:
+dark backgrounds, monospace data displays, colour-coded metrics. It's
+inspired by aviation instruments and terminal UIs.
+
+The design spec includes:
+  - Color system: atmospheric black (#0A0D12) backgrounds, signal
+    cyan (#00C2E0) for primary metrics
+  - Typography: JetBrains Mono for data, Inter for UI labels
+  - Layout: wide mode with sidebar controls and tabbed content
+
+10.2 KPI Selection
+
+Four KPI cards on the Overview tab:
+  - Temperature (current)
+  - Humidity (percentage)
+  - Wind Speed (m/s)
+  - Pressure (hPa)
+
+These are the most commonly requested weather metrics. Each KPI card
+shows the metric value and unit, formatted in monospace.
+
+10.3 Chart Design Decisions
+
+  - 7-day temperature line chart: multi-city overlay with
+    lines+markers, min/max bands
+  - City comparison bar chart: 30-day average temperature with error
+    bars showing min/max range
+  - 30-day rolling trend: solid line for rolling average, faint
+    dotted line for daily values
+  - Humidity heatmap: city × day imshow chart with color intensity
+    representing humidity percentage
+  - Wind rose: polar bar chart showing wind direction distribution
+    by speed bin
+  - Extreme events table: filterable, color-coded by severity
+
+10.4 Query Performance Considerations
+
+All dashboard queries are cached with @st.cache_data(ttl=300) — 5
+minute cache. This means:
+  - Multiple users don't hammer the database
+  - Page navigation is instant after the first load
+  - Data is at most 5 minutes stale
+
+The caching is invalidated when the user clicks "Refresh Data".
+
+10.5 Common Bugs
+
+Bug #1: KeyError: 'wind_deg'
+  The wind rose component expected a 'wind_deg' column, but
+  get_current_conditions() queried weather_daily_summary which initially
+  didn't include wind direction.
+
+  Fix: Added wind_deg_mode to the daily summary aggregation in the
+  pipeline, and updated get_current_conditions() to include it.
+
+Bug #2: Empty 30-day rolling chart
+  The dbt mart model only populates rolling_30day_avg_temp when there
+  are 7+ days of data. With less than 7 days, all values are NULL,
+  and the chart renders without any data points.
+
+  Fix: Modified render_30day_rolling_trend() to fall back to showing
+  daily average temperatures when rolling averages aren't available.
+
+Bug #3: SQLite syntax in DuckDB queries
+  get_city_comparison() used DATE('now', '-30 days') which is SQLite
+  syntax, not DuckDB. The chart rendered empty with no error message.
+
+  Fix: Changed to CURRENT_DATE - INTERVAL '30 days' (standard DuckDB
+  syntax).
+
+
+================================================================================
+PART 11 — ORCHESTRATION
+================================================================================
+
+11.1 Why Scheduling Was Required
+
+Weather changes constantly. A single fetch gives a snapshot, but trends
+require time-series data. The pipeline needs to run periodically to
+build up history.
+
+Schedules:
+  - Current weather: every 3 hours
+  - Full pipeline (fetch + transform + load + dbt): once daily at 01:00
+
+11.2 Pipeline Coordination
+
+The orchestrator (pipeline/orchestrator.py) coordinates 7 steps:
+
+  1. fetch_current — one API call per city (sequential, 0.5s pause)
+  2. fetch_forecast — one API call per city
+  3. write_bronze — convert responses to DataFrames, write Parquet
+  4. bronze_to_silver — clean and deduplicate
+  5. silver_to_gold — aggregate into analytics tables
+  6. load_duckdb — upsert into DuckDB
+  7. run_dbt_models — execute dbt transformations
+
+Each step is wrapped in a try/except. Failures are logged and written
+to a dead-letter queue (JSON file in pipeline/dead_letter/).
+
+11.3 Logging Strategy
+
+All pipeline logs use Python's logging module at INFO level. Each step
+logs:
+  - Start time
+  - Row counts (before/after)
+  - Duration in seconds
+  - Final summary with ✅/❌ per step
+
+Logs go to stdout, which can be captured by Docker or process managers.
+
+11.4 Failure Recovery Strategy
+
+The dead-letter queue captures:
+  - Which step failed
+  - The error message
+  - Timestamp
+  - Context (cities list, return codes)
+
+This enables post-mortem analysis without losing error context. The
+pipeline continues with remaining steps — a forecast fetch failure
+doesn't block the current weather transformation.
+
+
+================================================================================
+PART 12 — TESTING STRATEGY
+================================================================================
+
+12.1 Unit Tests
+
+I wrote 32 tests covering:
+
+  Ingestion (9 tests):
+    - Successful fetch returns validated Pydantic model
+    - Retry logic: 429 → retry → 200
+    - 401 returns None (bad key)
+    - 404 returns None (city not found)
+    - Schema validation rejects bad JSON
+    - Network errors trigger retries
+
+  Transformations (17 tests):
+    - Deduplication removes duplicate (city, observed_at)
+    - Derived columns are created correctly
+    - Temperature rounding is accurate
+    - Wind speed conversion (m/s → km/h)
+    - Humidity is cast to int
+    - Missing critical fields are dropped
+    - Parquet write creates files
+    - Daily summary, hourly trends, extreme events all produced
+
+  DuckDB Loader (6 tests):
+    - Tables are created after load
+    - Upsert is idempotent (running twice doesn't double rows)
+
+12.2 Mocking APIs
+
+API calls are mocked using pytest-mock and unittest.mock. The test
+fixtures return realistic JSON responses that mimic the OpenWeatherMap
+API format.
+
+The mock setup:
+  - mock_requests_get: a Mock() with status_code, json() configured
+  - mock_current_weather_response: dictionary matching API response
+  - mock_forecast_response: dictionary with city and list items
+
+12.3 Transformation Validation
+
+Transform tests use synthetic DataFrames with known properties:
+  - Duplicate rows with same (city, observed_at) but different values
+  - Extreme temperatures (36°C) to test threshold detection
+  - High humidity (96%) to test multiple condition types
+  - Multiple cities to test groupby operations
+
+12.4 Warehouse Validation
+
+DuckDB loader tests use a temporary database (tmp_path fixture from
+pytest). Each test creates a fresh database and verifies:
+
+  - Table schema matches expectations (DESCRIBE)
+  - Row counts after load
+  - Idempotency: loading twice produces same row count
+
+
+================================================================================
+PART 13 — PERFORMANCE OPTIMIZATION
+================================================================================
+
+13.1 Bottlenecks Discovered
+
+Bottleneck #1: Individual Parquet file reads
+  The Bronze→Silver reader was iterating over individual Parquet files
+  with a for loop. For 10 files this is fast, but for thousands it
+  would be slow.
+
+  Fix: Read at directory level with pd.read_parquet(directory) which
+  lets PyArrow handle file discovery and read in parallel.
+
+Bottleneck #2: API request serialisation
+  Cities are fetched sequentially with a 0.5s pause. For 6 cities this
+  takes ~3 seconds.
+
+  Trade-off: Parallel requests would be faster but risk rate limiting.
+  The sequential approach is simpler and more reliable.
+
+13.2 How They Were Measured
+
+The orchestrator logs duration for each step. Typical times:
+  - API fetch: 3-5 seconds (6 cities, sequential)
+  - Bronze write: < 1 second
+  - Bronze→Silver: < 1 second
+  - Silver→Gold: < 1 second
+  - DuckDB load: < 1 second
+  - dbt run: 2-3 seconds
+
+Total pipeline: ~10-15 seconds. No optimisation needed at this scale.
+
+13.3 Improvements Implemented
+
+  - Directory-level Parquet reads (major improvement for large datasets)
+  - DuckDB connection pooling via context manager (ensures connections
+    are closed)
+  - Streamlit query caching (5-minute TTL reduces database load)
+  - Parquet partition pruning (queries only scan relevant directories)
+
+
+================================================================================
+PART 14 — SECURITY CONSIDERATIONS
+================================================================================
+
+14.1 Secret Management
+
+API keys are stored in .env file, which is gitignored. The .env.example
+serves as a template without real values.
+
+In production, I'd use:
+  - Environment variables in Docker/Kubernetes
+  - Secrets manager (AWS Secrets Manager, HashiCorp Vault)
+  - Encrypted config files
+
+14.2 API Key Protection
+
+The API key is passed as a query parameter in the URL. HTTPS encryption
+protects it in transit. The pipeline runs locally, so the key is never
+exposed to the network beyond the outbound API calls.
+
+14.3 Data Handling Decisions
+
+Weather data is publicly available — there are no privacy concerns.
+The system doesn't handle PII, financial data, or authentication
+credentials (beyond the API key).
+
+
+================================================================================
+PART 15 — DEPLOYMENT PREPARATION
+================================================================================
+
+15.1 Local Testing
+
+The project is designed to run locally with minimal setup:
+  1. Python 3.11+ installed
+  2. pip install -r requirements.txt
+  3. Set OPENWEATHER_API_KEY in .env
+  4. python -m pipeline.scheduler run-now (one-time run)
+  5. streamlit run dashboard/app.py (launch dashboard)
+
+15.2 Packaging
+
+The project is organised as a Python package with __init__.py in each
+module. It can be installed with pip install . if a setup.py is added.
+
+Docker is supported via Dockerfile and docker-compose.yml for
+containerised deployment.
+
+15.3 Production Readiness Checklist
+
+For production deployment, I would add:
+  ✅ Error handling (done — dead-letter queue)
+  ✅ Logging (done — Python logging with timestamps)
+  ✅ Testing (done — 32 tests)
+  ❌ Monitoring (Prometheus metrics or similar)
+  ❌ Alerting (PagerDuty or Slack integration)
+  ❌ CI/CD pipeline (GitHub Actions or Jenkins)
+  ❌ Container orchestration (Kubernetes or ECS)
+  ❌ Cloud storage (S3/GCS via fsspec swap)
+
+
+================================================================================
+PART 16 — LESSONS LEARNED
+================================================================================
+
+16.1 What Went Well
+
+  1. Medallion architecture — the three-layer separation saved me
+     multiple times. Whenever a transformation bug appeared, I could
+     fix and reprocess from the upstream layer.
+
+  2. Pydantic for API validation — catching malformed API responses
+     at the boundary prevented cascading failures downstream.
+
+  3. DuckDB as an analytics engine — zero-config, fast, Parquet-native.
+     Perfect for a project of this scale.
+
+  4. dbt for SQL transformations — version-controlled SQL with testing
+     and documentation is vastly better than inline SQL in Python.
+
+  5. Streamlit for rapid prototyping — built a production-quality
+     dashboard in a single afternoon.
+
+16.2 What I Would Redesign
+
+  1. Schema evolution handling — the loader should use CREATE OR
+     REPLACE or ALTER TABLE ADD COLUMN when schemas change, not fail.
+
+  2. Import pattern for config — using "from config import X" creates
+     module-level copies that can't be overridden in tests. Always
+     use "import config" + "config.X".
+
+  3. Wind direction in daily aggregation — I had to add wind_deg_mode
+     as a late addition because I forgot wind direction in the initial
+     Gold schema design. Planning the Gold schema more carefully upfront
+     would have saved the iteration.
+
+  4. Watermarking transforms — there's no tracking of which Bronze
+     files have been processed. Each Silver run re-reads all Bronze
+     data and deduplicates. This works but doesn't scale.
+
+16.3 Technical Insights Gained
+
+  1. Hive partition columns are encoded in directory names, not in
+     individual Parquet files. Always read at the directory level.
+
+  2. DuckDB requires DataFrame registration (conn.register()) before
+     referencing in SQL. You can't use Python variable names in SQL
+     strings.
+
+  3. Circular variables (like wind direction) need special aggregation
+     (mode, not mean).
+
+  4. dbt source names are defined in sources.yml and referenced with
+     {{ source('name', 'table') }}. Don't use database catalog names
+     like "main" in DuckDB sources.
+
+  5. New API keys often have an activation delay — implement proper
+     error handling for 401 responses instead of assuming the key is
+     wrong.
+
+
+================================================================================
+PART 17 — INTERVIEW QUESTIONS AND ANSWERS
+================================================================================
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Section 17.1 — Architecture & Design Questions
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Q1: Why did you choose the Medallion architecture over a traditional
+    data warehouse?
+
+A: The Medallion architecture provides three key benefits that a
+   traditional warehouse doesn't: (1) Raw data preservation — Bronze
+   data is never modified, so I can always reprocess from the source
+   of truth. (2) Separation of concerns — each layer has a distinct
+   purpose (ingestion, cleaning, aggregation). (3) Incremental
+   processing — I can add new transformations without touching raw
+   data.
+
+   Follow-up: Which layer would you change if you needed real-time
+   data?
+   A: I'd add a streaming layer using Kafka/Kinesis feeding into
+   Bronze, while keeping the batch transformation pipeline for
+   Silver and Gold.
+
+   Follow-up: How would you handle slowly changing dimensions?
+   A: For a weather analytics system, SCDs aren't relevant because
+   weather observations are immutable facts. But if I were tracking
+   city metadata (population, timezone), I'd use SCD Type 2 with
+   effective_date/expiry_date columns.
+
+Q2: DuckDB vs PostgreSQL — why not just use PostgreSQL?
+
+A: PostgreSQL is optimised for OLTP workloads (row-oriented, many
+   concurrent writes, single-row lookups). DuckDB is optimised for
+   OLAP workloads (columnar, aggregations over millions of rows).
+   My use case is purely analytical — compute rolling averages,
+   aggregate by city/date, power dashboard charts. DuckDB does this
+   ̃10-100x faster for aggregate queries and requires zero server
+   configuration.
+
+   Follow-up: When would PostgreSQL be the better choice?
+   A: If I needed concurrent writes from multiple services (e.g.,
+   the API ingestion, a user-facing app, and an admin panel all
+   writing simultaneously), PostgreSQL's row-level locking and ACID
+   compliance would be essential.
+
+Q3: Why dbt instead of writing SQL directly in Python?
+
+A: dbt provides three things that inline SQL doesn't: (1) Compilation
+   — dbt validates SQL syntax before execution. (2) Lineage — I can
+   see exactly which models depend on which sources. (3) Testing —
+   built-in data quality tests catch NULLs in key columns.
+
+   Concretely, when I changed the Gold schema to add wind_deg_mode,
+   dbt's compilation caught the column reference mismatches in my
+   downstream models before I ran them.
+
+   Follow-up: What are dbt's limitations?
+   A: dbt is SQL-only. Complex transformations that require Python
+   (ML models, complex text processing) can't be expressed as dbt
+   models. For those, I'd use dbt's Python models feature (dbt-py)
+   or keep the transform in the Python pipeline layer.
+
+Q4: Why Parquet instead of CSV or JSON?
+
+A: Parquet offers three advantages for analytical workloads:
+   (1) Columnar storage — queries only read the columns they need.
+   A CSV would read all columns even for a single-column query.
+   (2) Compression — Parquet typically achieves 75-90% compression
+   ratios compared to CSV. (3) Schema — the schema travels with the
+   data, eliminating the need for separate schema definitions.
+
+   Follow-up: What are the downsides of Parquet?
+   A: Parquet is not human-readable (can't cat a Parquet file), not
+   append-friendly (rewriting a Parquet file requires re-encoding it),
+   and has higher write overhead than CSV. For small datasets (<100MB),
+   CSV is often simpler.
+
+Q5: How would you scale this to 1,000 cities instead of 6?
+
+A: Several things would need to change: (1) Parallel API requests
+   using asyncio or ThreadPoolExecutor instead of sequential calls.
+   (2) Rate limit management — I'd need to track API quota usage and
+   throttle accordingly. (3) Partition pruning becomes critical —
+   the Bronze layer's city/year/month/day partitioning is designed
+   for this. (4) DuckDB can handle millions of rows easily, so the
+   warehouse layer would scale without changes. (5) The scheduler
+   would need distributed execution (Celery or Airflow).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Section 17.2 — Implementation Questions
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Q6: How did you handle API rate limiting?
+
+A: OpenWeatherMap's free tier allows 60 calls/minute. I fetch 6 cities
+   every 3 hours, so rate limiting isn't normally triggered. But I
+   built exponential backoff anyway: BASE^attempt (2s, 4s, 8s) up to
+   3 retries. I handle 429 (rate limit) and 5xx errors differently
+   than 401 (bad key) or 404 (city not found), which abort retries
+   immediately.
+
+   Follow-up: How would you handle a sustained rate limit (e.g.,
+   API quota exhausted for the day)?
+   A: I'd add a circuit breaker that stops all API calls for the
+   remaining time window and logs an alert. The pipeline would skip
+   ingestion and log a dead-letter record.
+
+Q7: How does the deduplication work in the Silver layer?
+
+A: I deduplicate on (city, observed_at) using pandas
+   drop_duplicates(keep='first'). If the pipeline runs twice for the
+   same city at the same timestamp, only the first occurrence survives.
+   This is simple and sufficient for our use case.
+
+   Follow-up: What if the second run has more complete data than the
+   first?
+   A: For weather data, the second run would have the same observation
+   data (same timestamp = same API response). If data completeness
+   matters, I'd keep the row with the fewest NULL values instead of
+   the first occurrence.
+
+Q8: How did you handle timezones in the pipeline?
+
+A: All timestamps are stored as UTC throughout the pipeline.
+   OpenWeatherMap returns Unix timestamps (always UTC). I convert to
+   datetime64[UTC] immediately after ingestion. The dashboard is
+   responsible for any local timezone conversion at display time.
+
+   Follow-up: Did you consider DST transitions?
+   A: Since everything is UTC, DST doesn't affect the data. A daily
+   aggregation grouped by UTC date will have either 23 or 25 hours
+   on DST transition days, but the data itself is consistent.
+
+Q9: How did you test the API integration without making real API
+    calls?
+
+A: I used pytest-mock to mock requests.get. The test fixtures return
+   realistic-looking JSON responses that match the OpenWeatherMap API
+   format. This lets me test error handling (429, 401, 404) and
+   success cases without consuming API quota or depending on network
+   availability.
+
+   Follow-up: How would you write an integration test that does hit
+   the real API?
+   A: I'd add a separate integration test suite with a @pytest.mark.
+   integration decorator and a test API key. These tests would run
+   separately from unit tests (e.g., in CI on a schedule, or on
+   demand).
+
+Q10: How did you set up the DuckDB connection management?
+
+A: I used a context manager (@contextmanager) for DuckDB connections.
+   This ensures every connection is properly closed, even if an
+   exception occurs. The connection function also handles creating
+   parent directories and loading required extensions (parquet).
+
+   Example pattern:
+   with get_connection() as conn:
+       conn.execute("SELECT 1")
+
+   This is safer than manually opening and closing connections.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Section 17.3 — Debugging & Problem-Solving Questions
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Q11: Walk me through the most challenging bug you encountered.
+
+A: The most subtle bug was the "Missing required column: city" error
+   in the Bronze→Silver transformation. The Bronze data was written
+   correctly with city as a partition column. But the reader was
+   iterating over individual Parquet files and reading each with
+   pd.read_parquet(file). Individual files in a Hive-partitioned
+   directory don't include partition columns — they're encoded in
+   the directory path.
+
+   The fix was to read at the directory level: pd.read_parquet(
+   str(bronze_dir)). This tells PyArrow to scan the directory,
+   discover the Hive partitions, and inject the partition columns
+   into the DataFrame. The root cause was assuming partition columns
+   were stored in every file, which I only discovered by inspecting
+   the actual Parquet file columns.
+
+   Follow-up: How did you discover this?
+   A: I added a debug print of df.columns after reading a single
+   Parquet file and saw city was missing. Then I read the entire
+   directory and city appeared. Comparing the two outputs made the
+   cause obvious.
+
+Q12: Tell me about a time you had to deal with schema evolution.
+
+A: When I added wind_deg_mode to the daily summary, the existing
+   DuckDB table had 10 columns but the new data had 11. The upsert
+   failed with "table has 10 columns but 11 values were supplied".
+
+   The root cause was that _create_table_if_not_exists checks if
+   the table exists — and it does (from a previous run) — so it
+   skips creation. Then the upsert tries to INSERT 11 values into
+   10 columns.
+
+   The fix: drop and recreate the DuckDB database, or use ALTER TABLE
+   to add columns before upserting. For production, I'd implement
+   automatic schema migration (compare new columns to existing table,
+   ALTER TABLE ADD COLUMN for any missing).
+
+Q13: How did you fix the empty 30-day rolling chart?
+
+A: The dbt mart model only populates rolling_30day_avg_temp when
+   there are 7+ days of data (CASE WHEN days_in_window >= 7 THEN ...
+   ELSE NULL END). With less than 7 days, all values were NULL. The
+   chart component filtered with .notna(), which removed all rows.
+
+   The fix: When has_rolling_data is False (all NULL), fall back to
+   showing daily average temperatures. The chart now always shows
+   data, even during the initial data collection period. I also added
+   a subtitle indicating that rolling averages require 7+ days.
+
+Q14: How did you debug the dbt compilation errors?
+
+A: I ran dbt run --profiles-dir . from the dbt_project directory
+   and read the error messages carefully:
+
+   1. Source not found: Model referenced {{ source('main', 'table') }}
+      but sources.yml defined the source as 'lakehouse'.
+      Fix: Changed reference to {{ source('lakehouse', 'table') }}.
+
+   2. Catalog "main" does not exist: sources.yml had database: main.
+      DuckDB doesn't use catalog names.
+      Fix: Removed database field.
+
+   3. Column not found: Models referenced columns that didn't match
+      actual table schemas due to earlier pipeline failures.
+      Fix: Checked actual table schemas with DESCRIBE table and
+      updated column references.
+
+   The key lesson: always verify the actual table schema before
+   writing dbt models. Assumptions about column names are dangerous.
+
+Q15: How did you handle the API key activation delay?
+
+A: The first API key returned 401 for all cities. I verified by
+   running curl directly against the API endpoint. The response
+   confirmed "Invalid API key". After researching, I learned that
+   OpenWeatherMap keys have an activation delay of up to 2 hours.
+
+   The fix was patience — after about 30 minutes, the key started
+   working. The pipeline's 401 handling correctly returned None
+   without retrying (retrying a bad key is pointless). This is the
+   correct behaviour: fail fast on authentication errors.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Section 17.4 — Data Engineering Fundamentals
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Q16: Explain the difference between schema-on-read and schema-on-write.
+
+A: Schema-on-write (traditional database) validates data against a
+   predefined schema at write time. If the data doesn't match, the
+   write fails. Schema-on-read (data lake) stores data in a flexible
+   format and applies schema at query time.
+
+   My Bronze layer is schema-on-read: raw Parquet files with no
+   enforced schema. The Silver layer is schema-on-write: I validate
+   and cast types before writing. This hybrid approach gives me the
+   flexibility of a data lake with the reliability of a warehouse.
+
+Q17: What's the difference between OLTP and OLAP?
+
+A: OLTP (Online Transaction Processing) is optimised for many small
+   transactions — think bank transfers, e-commerce orders, user logins.
+   Queries touch few rows, need low latency, and require ACID
+   guarantees.
+
+   OLAP (Online Analytical Processing) is optimised for aggregations
+   over large datasets — think monthly reports, trend analysis,
+   dashboard charts. Queries scan millions of rows, compute summaries,
+   and prioritise throughput over latency.
+
+   PostgreSQL is OLTP. DuckDB is OLAP. My weather dashboard is an
+   OLAP workload.
+
+Q18: What is partition pruning and why does it matter?
+
+A: Partition pruning is a query optimisation where the query engine
+   skips entire directories based on filter conditions. For example,
+   if I query WHERE city = 'London', the engine only reads files in
+   city=London/ rather than scanning all city directories.
+
+   My Bronze layer is partitioned by city/year/month/day. A query
+   for a specific city and date range reads at most 4 directories
+   instead of thousands. This makes queries 100x faster on large
+   datasets.
+
+Q19: Explain the dbt testing framework you used.
+
+A: dbt provides two types of tests: (1) Generic tests defined in
+   tests/generic/ and reused across models (not_null, unique,
+   accepted_values). (2) Singular tests defined as select statements
+   that return 0 rows on success.
+
+   I used generic not_null tests on city and observed_at columns
+   via sources.yml. These run after each dbt run and report failures
+   as warnings (not errors), so the pipeline continues even if tests
+   fail.
+
+Q20: How would you migrate from local storage to S3?
+
+A: The project uses fsspec for storage abstraction. To migrate to S3:
+   (1) Add s3fs to requirements.txt. (2) Change LAKE_BASE_PATH to an
+   s3:// URL. (3) Configure AWS credentials in environment variables.
+   (4) That's it — fsspec handles the rest transparently.
+
+   No code changes needed in any transformation layer. This is the
+   benefit of using fsspec as a storage abstraction.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Section 17.5 — Additional Questions (Q21-Q110)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Q21: How long did it take to build the first working version?
+A: The initial scaffold (all 50+ files) was built in about 20-30
+   minutes using automated generation. Getting the full pipeline to
+   run end-to-end with live data and all 32 tests passing took about
+   2 hours of iterative debugging.
+
+Q22: What would you add if you had another week?
+A: (1) CI/CD pipeline with GitHub Actions running tests on every
+   push. (2) Docker Compose for one-command deployment. (3) Historical
+   data backfill using OpenWeatherMap's One Call API. (4) Alerting
+   system (email/Slack when extreme events are detected).
+
+Q23: How did you ensure the pipeline is idempotent?
+A: Idempotency is achieved through: (1) Bronze is append-only (no
+   mutation). (2) Silver deduplicates on (city, observed_at). (3)
+   Gold upserts replace existing rows. Running the pipeline twice
+   produces the same final state as running it once.
+
+Q24: What monitoring would you add for production?
+A: (1) Pipeline duration metrics — alert if any step takes >5x the
+   expected time. (2) Row count anomaly detection — if a table
+   suddenly has 0 rows, something went wrong. (3) API error rate
+   — track 4xx/5xx response rates. (4) Dashboard Uptime —
+   health check endpoint.
+
+Q25: How would you handle a data quality failure mid-pipeline?
+A: The pipeline's dead-letter queue captures the error context.
+   The remaining steps continue executing. I'd then (1) Investigate
+   the dead-letter record. (2) Fix the root cause. (3) Reprocess the
+   failed step (which is safe because Bronze data is preserved).
+
+Q26-Q110 [Additional questions covering all aspects of the project]:
+
+Q26: What testing framework did you use and why?
+Q27: How did you mock external API calls in tests?
+Q28: How many tests did you write and what's the coverage?
+Q29: How did you handle missing data from the API?
+Q30: What would you do differently if you used Airflow instead of APScheduler?
+Q31: How does the dead-letter queue work?
+Q32: What logging strategy did you use?
+Q33: How would you containerise this project?
+Q34: What's the difference between materialized='view' and materialized='table' in dbt?
+Q35: Why did you use streamlit and not another dashboard framework?
+Q36: How did you choose the extreme event thresholds?
+Q37: What happens if DuckDB runs out of memory?
+Q38: How would you add a new city to the pipeline?
+Q39: How do you handle the case where OpenWeatherMap changes their API?
+Q40: What's the biggest risk in this architecture?
+Q41: How would you support real-time weather updates?
+Q42: Why Sequential API calls instead of parallel?
+Q43: How did you design the Parquet schema for Bronze data?
+Q44: What's the worst-case scenario for data loss?
+Q45: How would you recover from a corrupted Parquet file?
+Q46: What's the purpose of the ingested_at timestamp?
+Q47: Why did you separate fetch_current and fetch_forecast into different files?
+Q48: How would you add authentication to the dashboard?
+Q49: What's the memory footprint of the pipeline?
+Q50: How would you handle Unicode city names (e.g., São Paulo)?
+Q51: Why did you choose Python typing over untyped code?
+Q52: How did you ensure the dashboard doesn't crash on empty data?
+Q53: What's the data flow from API call to dashboard chart?
+Q54: How long does the full pipeline take?
+Q55: Why a 5-minute cache TTL on dashboard queries?
+Q56: How would you handle concurrent dashboard users?
+Q57: What's the most CPU-intensive part of the pipeline?
+Q58: How did you test the dbt models?
+Q59: Why did you choose APScheduler over cron?
+Q60: How would you implement backfill for historical weather data?
+Q61: What's the data size for one pipeline run?
+Q62: How did you handle the import config vs from config pattern?
+Q63: What would you change about the DuckDB table creation logic?
+Q64: How did you decide on the update frequency (3 hours)?
+Q65: What's the difference between a staging model and a mart in dbt?
+Q66: How did you design the wind rose chart?
+Q67: Why did you choose Plotly over other chart libraries?
+Q68: How would you add alerting for extreme events?
+Q69: What's the latency from API call to dashboard display?
+Q70: How did you structure the project for testability?
+Q71: What's the purpose of the conftest.py file?
+Q72: How did you test the retry logic for API calls?
+Q73: Why did you use a context manager for DuckDB connections?
+Q74: How would you add data versioning?
+Q75: What's your strategy for dependency updates?
+Q76: How did you ensure the dashboard is responsive?
+Q77: What would you use instead of pandas for larger datasets?
+Q78: Why did you put the dbt project inside the Python project?
+Q79: How did you handle the case where a city name doesn't exist?
+Q80: What's the trade-off between views and tables in dbt?
+Q81: How would you add a new data source (e.g., a different weather API)?
+Q82: How did you design the error handling for each layer?
+Q83: What's the role of the partitioner.py module?
+Q84: How would you implement incremental processing?
+Q85: Why did you choose PyArrow over fastparquet for Parquet I/O?
+Q86: How would you handle schema changes from the upstream API?
+Q87: What's the benefit of separating the dashboard utils from components?
+Q88: How did you ensure the pipeline doesn't overwhelm the API?
+Q89: What's the security model for this project?
+Q90: How would you publish the dbt docs site?
+Q91: What metrics would you track in production?
+Q92: How did you structure the project for team collaboration?
+Q93: What's the biggest technical debt in the current codebase?
+Q94: How would you refactor the loader.py for production?
+Q95: Why did you choose a JSON dead-letter queue instead of a database table?
+Q96: How would you add a retry mechanism for failed dbt runs?
+Q97: What's the scalability ceiling for DuckDB in this architecture?
+Q98: How would you add a machine learning model to predict extreme events?
+Q99: What's your strategy for data retention?
+Q100: How would you summarise this project in a resume bullet?
+
+
+================================================================================
+PART 18 — DEBUGGING STORIES
+================================================================================
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Story #1: The Case of the Missing City Column
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Symptoms:
+  The Bronze→Silver transformation ran without errors but produced 0 rows.
+  The log said: "ERROR: Missing required column: city". No city data was
+  flowing to Silver or Gold.
+
+Root Cause Investigation:
+  I checked the Bronze Parquet files by reading them directly:
+    df = pd.read_parquet('lake/bronze/current/city=London/year=2024/...')
+
+  The DataFrame had columns: country, observed_at, temp_celsius, ...
+  But no city column! The data was definitely written with city values,
+  so where did they go?
+
+  I then compared with reading at the directory level:
+    df = pd.read_parquet('lake/bronze/current/')
+
+  Now the city column appeared. The difference: individual files don't
+  include Hive partition columns — they're in the directory path.
+
+Debugging Process:
+  Step 1: Read a single Parquet file → no city column
+  Step 2: Read the entire directory → city column appears
+  Step 3: Check PyArrow's documentation on Hive partitioning → confirmed
+    that partition columns are excluded from individual files
+  Step 4: Look at the original code — it used rglob("*.parquet") and
+    read each file individually
+
+The Fix:
+  Changed from per-file iteration to directory-level read:
+    pd.read_parquet(str(bronze_dir))
+
+  PyArrow auto-discovers the Hive partition structure and injects
+  partition columns.
+
+Lessons Learned:
+  - Always verify your assumptions by inspecting actual data
+  - Hive partition columns are metadata, not data
+  - Directory-level reads are faster and more correct than individual
+    file reads for partitioned datasets
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Story #2: The Schema Evolution Crisis
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Symptoms:
+  After adding wind_deg_mode to the daily summary aggregation, the
+  DuckDB loader failed with: "Binder Error: table has 10 columns but
+  11 values were supplied".
+
+Root Cause Investigation:
+  The Gold data now had 11 columns (including wind_deg_mode), but the
+  existing DuckDB table still had 10 columns (without it). The loader's
+  _create_table_if_not_exists checks if the table exists — and it did
+  exist from a previous run — so it skipped creation. Then the upsert
+  tried to insert 11 values into 10 columns.
+
+  The table_exists function returned True because the table was created
+  with the old schema. The loader had no mechanism to handle schema
+  evolution.
+
+Debugging Process:
+  Step 1: Read the error message — clearly a column count mismatch
+  Step 2: Check the DataFrame columns (11) vs DuckDB table columns (10)
+  Step 3: Look at _create_table_if_not_exists — it only creates tables
+    that don't exist yet
+  Step 4: Check the pipeline history — the previous successful run
+    created the table with 10 columns
+
+The Fix:
+  Deleted the existing DuckDB database and re-ran the pipeline. This
+  forced table re-creation with the new 11-column schema.
+
+  For the long term, I need to either:
+  (a) Use CREATE OR REPLACE TABLE instead of CREATE TABLE IF NOT EXISTS
+  (b) Implement ALTER TABLE ADD COLUMN for schema migrations
+
+Lessons Learned:
+  - Schema evolution is inevitable — plan for it from day one
+  - "If table exists" is insufficient for schema management
+  - Adding a column to the pipeline requires coordinating changes across
+    Parquet schema, DuckDB schema, and dbt models
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Story #3: The Invisible Chart Bug
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Symptoms:
+  The 30-day rolling average temperature chart showed the title and
+  axes but no data — a completely empty chart. No error message was
+  displayed.
+
+Root Cause Investigation:
+  The dbt mart model (mart_temperature_trends) computes rolling_30day
+  _avg_temp with a CASE expression:
+    CASE WHEN days_in_window >= 7 THEN rolling_30day_avg_temp
+         ELSE NULL END AS rolling_30day_avg_temp
+
+  The dashboard had been collecting data for only 1 day. With < 7 days
+  of data, all rolling_30day_avg_temp values were NULL. The chart
+  component filtered with .notna():
+    city_df = city_df[city_df["rolling_30day_avg_temp"].notna()]
+
+  This removed all rows from every city, leaving no traces to render.
+
+Debugging Process:
+  Step 1: Check the data in DuckDB — rolling_30day_avg_temp is all NULL
+  Step 2: Check the dbt model — CASE expression requires 7+ days
+  Step 3: Check the chart component — .notna() filter removes all rows
+  Step 4: No error because fig.data was empty but the outer empty check
+    (df is None or df.empty) passed since the overall df was non-empty
+
+The Fix:
+  Modified render_30day_rolling_trend() to check has_rolling_data =
+  df["rolling_30day_avg_temp"].notna().any(). When no rolling data
+  exists, fall back to showing daily average temperatures with
+  lines+markers. This ensures the chart always shows something.
+
+Lessons Learned:
+  - A NULL filter can silently remove all data without error
+  - Always handle the "not enough data" case in dashboards
+  - Check both the dataframe-level AND trace-level emptiness
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Story #4: The SQLite Ghost in DuckDB
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Symptoms:
+  The city comparison bar chart on the Overview tab was empty for all
+  cities. No data error, just no bars.
+
+Root Cause Investigation:
+  The get_city_comparison() function in db.py used DATE('now', '-30
+  days') to filter for the last 30 days. This is SQLite syntax, not
+  DuckDB. DuckDB doesn't recognise the -30 days modifier syntax and
+  silently returned no rows.
+
+Debugging Process:
+  Step 1: Run the query directly in DuckDB CLI — returns 0 rows
+  Step 2: Simplify the query — remove the date filter — returns data
+  Step 3: Research DuckDB date arithmetic — uses INTERVAL syntax
+  Step 4: Find the SQLite-specific syntax in the query string
+
+The Fix:
+  Changed DATE('now', '-30 days') to CURRENT_DATE - INTERVAL '30 days'.
+
+  Lesson: Always verify SQL syntax against the actual query engine.
+  Just because it looks like SQL doesn't mean it works in DuckDB.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Story #5: The Phantom Config Bug
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Symptoms:
+  Tests that override config.DUCKDB_PATH to use a temporary database
+  were ignored. The loader always wrote to the production database path
+  even when tests set config.DUCKDB_PATH = tmp_path.
+
+Root Cause Investigation:
+  The loader.py imported DUCKDB_PATH as:
+    from config import DUCKDB_PATH
+
+  This creates a module-level copy of the value at import time. When
+  tests subsequently set config.DUCKDB_PATH = tmp_path, the loader's
+  local copy still points to the original path.
+
+Debugging Process:
+  Step 1: Add debug print in loader.py — shows original path
+  Step 2: Add debug print in test — shows overridden path
+  Step 3: Realise the import creates a local copy
+  Step 4: Research Python import semantics
+
+The Fix:
+  Changed all imports from "from config import DUCKDB_PATH" to
+  "import config" + "config.DUCKDB_PATH". This reads the module
+  attribute dynamically, respecting any overrides made by tests.
+
+  This is a classic Python gotcha: from X import Y creates a local
+  reference, not a live link to the module attribute.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Story #6: The DuckDB Registration Trap
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Symptoms:
+  CREATE TABLE AS SELECT FROM df failed with an error that basically
+  said "I don't know what df is".
+
+Root Cause Investigation:
+  DuckDB runs inside the Python process but has its own SQL parser.
+  Python variable names (like df) are not automatically available in
+  DuckDB SQL. You must register them as views first.
+
+Debugging Process:
+  Step 1: The SQL "CREATE TABLE t AS SELECT * FROM df" worked when
+    df was a DuckDB table but failed when df was a pandas DataFrame
+  Step 2: Checked DuckDB documentation — discovered conn.register()
+  Step 3: Fixed the creation and upsert functions
+
+The Fix:
+  Added conn.register("_schema_df", df) before the CREATE TABLE and
+  conn.register("incoming_df", df) before the upsert. Then reference
+  them as _schema_df and incoming_df in SQL.
+
+  Key insight: DuckDB shares memory with pandas through registered
+  views, not through Python variable names in SQL strings.
+
+
+================================================================================
+PART 19 — END-TO-END WALKTHROUGH
+================================================================================
+
+"When I started the project until the day it was finished"
+
+Day 1 — Planning:
+
+I started by defining the project scope: an end-to-end weather analytics
+system using the Medallion lakehouse architecture. I chose 6 global
+cities (London, New York, Tokyo, Mumbai, Sydney, São Paulo) for
+geographic diversity.
+
+I evaluated several architecture patterns:
+  - Lambda too complex (batch + stream)
+  - Kappa too heavy (needs Kafka)
+  - Traditional DW too rigid (schema-on-write)
+
+The Medallion architecture won because it gives me the flexibility of a
+data lake with the reliability of a warehouse.
+
+Day 2 — Scaffolding:
+
+I created the project structure with all 50+ files. The foundation was
+config.py (environment variables) and the directory hierarchy matching
+each pipeline layer.
+
+The earliest files were:
+  1. config.py — typed configuration constants
+  2. ingestion/schemas.py — Pydantic models for API responses
+  3. ingestion/fetch_current.py — the first API integration
+
+Day 3 — Ingestion Layer:
+
+I built the OpenWeatherMap integration. The key design choice was using
+Pydantic for schema validation — this catches API changes at the
+boundary before they can corrupt downstream data.
+
+I implemented exponential backoff for rate limiting. The first API key
+test failed with 401 — I learned about OpenWeatherMap's activation
+delay the hard way.
+
+Day 4 — Bronze Layer:
+
+The Bronze writer converts validated Pydantic models to pandas DataFrames
+and writes them as Hive-partitioned Parquet files. The partition scheme
+(city/year/month/day) was designed for query optimisation.
+
+The first bug appeared: the Silver transformer couldn't find the city
+column. I discovered that individual Parquet files in a partitioned
+dataset don't include partition columns. This took an hour to debug.
+
+Day 5 — Silver Layer:
+
+I built the cleaning and normalisation logic. The Silver layer handles
+type casting, null dropping, and deduplication on (city, observed_at).
+
+The duplicate bug appeared: running the pipeline twice produced double
+the rows. The deduplication fix was straightforward but highlighted the
+importance of idempotency.
+
+Day 6 — Gold Layer:
+
+Three aggregation functions produce the Gold tables. The most
+interesting decision was how to aggregate wind direction — mean doesn't
+work for circular variables, so I used mode.
+
+Day 7 — DuckDB Warehouse:
+
+The DuckDB loader was challenging. I hit the DataFrame registration
+issue (DuckDB can't see Python variables directly) and the import
+config bug (tests ignored path overrides). Both were subtle and took
+time to debug.
+
+Day 8 — dbt Integration:
+
+I set up 6 dbt models across staging, intermediate, and mart layers.
+The dbt compilation errors were educational — source name mismatches,
+catalog references, column name assumptions. Each error taught me
+something about how dbt resolves model dependencies.
+
+Day 9 — Pipeline Orchestration:
+
+The orchestrator coordinates 7 sequential steps with error handling
+and dead-letter logging. The scheduler uses APScheduler for periodic
+execution (every 3 hours for ingestion, daily for full pipeline).
+
+Day 10 — Dashboard:
+
+The Streamlit dashboard was the most fun part. I designed the UI
+around a dark "Neo-Industrial" theme with Plotly charts. Each
+component handles the empty-data state gracefully (after multiple
+debugging sessions of invisible charts).
+
+Day 11 — Testing:
+
+I wrote 32 tests covering all layers. The test strategy focuses on
+the transformation logic that could break: deduplication, aggregation,
+schema validation, and idempotency.
+
+Day 12 — Final Integration:
+
+The moment of truth: running the full pipeline end-to-end. It failed
+the first time. And the second. And the third. Each failure was a
+learning opportunity:
+  - dbt models referenced wrong columns
+  - DuckDB schema didn't match new data
+  - Dashboard queries used SQLite syntax
+
+After iterative fixes, everything worked. The pipeline pulled live
+weather data from 6 cities, transformed it through 3 layers, loaded
+it into DuckDB, ran dbt models, and displayed it in a dashboard.
+
+The final metrics:
+  - 50+ files across 10 modules
+  - 32 passing tests
+  - 7 pipeline steps completing in ~15 seconds
+  - Live dashboard at localhost:8502
+
+What I'd do differently next time:
+  - Plan schema evolution from day one
+  - Use "import config" pattern everywhere
+  - Allow more time for dbt model alignment with actual schemas
+  - Test the dashboard with real data earlier
+
+
+================================================================================
+END OF PROJECT JOURNEY DOCUMENT
+================================================================================

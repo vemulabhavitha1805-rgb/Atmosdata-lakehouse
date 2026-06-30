@@ -1,0 +1,50 @@
+# AtmosData Lakehouse — dbt Source Definitions
+# Defines the raw DuckDB tables loaded by the Python pipeline
+# as upstream sources for dbt staging models.
+
+version: 2
+
+sources:
+  - name: lakehouse
+    description: "AtmosData Lakehouse DuckDB warehouse — Gold-layer tables loaded by the Python ETL pipeline."
+    schema: main
+    tables:
+      - name: weather_daily_summary
+        description: "Daily aggregated weather summary per city (min/max/avg temp, humidity, pressure, wind)."
+        columns:
+          - name: city
+            description: "City name"
+            tests:
+              - not_null
+          - name: date
+            description: "Observation date"
+            tests:
+              - not_null
+
+      - name: weather_hourly_trends
+        description: "Hourly temperature and wind speed trends per city."
+        columns:
+          - name: city
+            description: "City name"
+            tests:
+              - not_null
+          - name: hour
+            description: "Hour timestamp"
+            tests:
+              - not_null
+
+      - name: weather_extreme_events
+        description: "Extreme weather events where conditions exceed configured thresholds, with severity classification."
+        columns:
+          - name: city
+            description: "City name"
+            tests:
+              - not_null
+          - name: observed_at
+            description: "Event timestamp"
+            tests:
+              - not_null
+          - name: severity
+            description: "Severity classification (SEVERE, MODERATE, WATCH, OBSERVE)"
+            tests:
+              - not_null

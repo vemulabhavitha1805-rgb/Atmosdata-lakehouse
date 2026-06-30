@@ -1,0 +1,65 @@
+# AtmosData Lakehouse — .gitignore
+
+# Environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.coverage.*
+*.cover
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Lake data (Parquet files + DuckDB)
+lake/bronze/
+lake/silver/
+lake/gold/
+lake/warehouse.duckdb
+lake/warehouse/
+lake/*.duckdb
+lake/*.wal
+
+# dbt
+dbt_project/dbt_packages/
+dbt_project/logs/
+dbt_project/target/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Notebooks checkpoint
+notebooks/.ipynb_checkpoints/
+
+# Logs
+*.log
+logs/
+
+# Dead letter queue
+pipeline/dead_letter/
+
+# Other
+*.orig
+*.bak

@@ -1,0 +1,45 @@
+# AtmosData Lakehouse — Docker Compose
+# Optional local orchestration for the dashboard and scheduler.
+#
+# Usage:
+#   docker compose up -d          # Start dashboard + scheduler
+#   docker compose up dashboard   # Start dashboard only
+#   docker compose run scheduler python -m pipeline.scheduler run-now
+
+version: "3.9"
+
+services:
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: atmosdata-dashboard
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    volumes:
+      - ./lake:/app/lake
+      - ./.env:/app/.env
+    command: streamlit run dashboard/app.py --server.port=8501 --server.address=0.0.0.0
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: atmosdata-scheduler
+    env_file:
+      - .env
+    volumes:
+      - ./lake:/app/lake
+      - ./.env:/app/.env
+    command: python -m pipeline.scheduler start
+    restart: unless-stopped
+    depends_on:
+      - dashboard
